@@ -25,19 +25,41 @@ extension PCMContainer {
     ///   - sampleRate: The sample rate of the chunks. If `nil`, the file's own rate.
     ///   - maximumFrameCount: The number of frames in every chunk but the last, which can be shorter.
     ///
-    /// - Throws: An error if the file cannot be opened as audio.
-    public static func chunks(from source: FinderItem, sampleRate: Double? = nil, maximumFrameCount: Int = 65_536) throws -> Chunks {
+    /// The format is read from the first audio track of the asset, the same track that is decoded, so any container `AVAssetReader` can decode, video included, can be read.
+    ///
+    /// - Throws: ``ReadError/noAudioTrack`` if the file has no audio track, ``ReadError/formatUnavailable`` if the track's format cannot be read, or the error AVFoundation throws if the file cannot be opened.
+    public static func chunks(from source: FinderItem, sampleRate: Double? = nil, maximumFrameCount: Int = 65_536) async throws -> Chunks {
         precondition(maximumFrameCount > 0, "`maximumFrameCount` must be positive.")
-        let file = try AVAudioFile(forReading: source.url)
-        let fileSampleRate = file.processingFormat.sampleRate
-        let sampleRate = sampleRate ?? fileSampleRate
+        let asset = AVURLAsset(url: source.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        guard let track = try await asset.loadTracks(withMediaType: .audio).first else {
+            throw ReadError.noAudioTrack
+        }
+        let (formatDescriptions, timeRange) = try await track.load(.formatDescriptions, .timeRange)
+        guard let format = formatDescriptions.first.flatMap(Self.decodedFormat(of:)),
+              format.mChannelsPerFrame > 0, format.mSampleRate > 0 else {
+            throw ReadError.formatUnavailable
+        }
+
+        let sampleRate = sampleRate ?? format.mSampleRate
+        let estimatedFrameCount = timeRange.duration.seconds * sampleRate
         return Chunks(
-            url: source.url,
+            asset: asset,
+            trackID: track.trackID,
             sampleRate: sampleRate,
-            channelCount: Int(file.processingFormat.channelCount),
-            estimatedFrameCount: Int((Double(file.length) * sampleRate / fileSampleRate).rounded()),
+            channelCount: Int(format.mChannelsPerFrame),
+            estimatedFrameCount: estimatedFrameCount.isFinite ? Int(estimatedFrameCount.rounded()) : 0,
             maximumFrameCount: maximumFrameCount
         )
+    }
+
+    /// The format `formatDescription` decodes to.
+    ///
+    /// The richest decodable layer is preferred: for HE-AAC, the stream description gives the core layer, at half the decoded rate, and, for HE-AAC v2, one channel where two are decoded.
+    private static func decodedFormat(of formatDescription: CMFormatDescription) -> AudioStreamBasicDescription? {
+        if let richest = CMAudioFormatDescriptionGetRichestDecodableFormat(formatDescription) {
+            return richest.pointee.mASBD
+        }
+        return CMAudioFormatDescriptionGetStreamBasicDescription(formatDescription)?.pointee
     }
     
     /// The consecutive chunks of a decoded audio file. See ``PCMContainer/chunks(from:sampleRate:maximumFrameCount:)``.
@@ -46,8 +68,11 @@ extension PCMContainer {
         public typealias Element = Chunk
         public typealias Failure = any Error
         
-        let url: URL
-        
+        let asset: AVURLAsset
+
+        /// The ID of the audio track of ``asset`` that is decoded. `AVAssetTrack` isn't `Sendable`, so the decoder looks it up again; the asset has it loaded.
+        let trackID: CMPersistentTrackID
+
         /// The sample rate of the chunks: the requested one, or the file's own.
         public let sampleRate: Double
         
@@ -282,8 +307,7 @@ extension PCMContainer.Chunks {
         }
         
         private func start() async throws {
-            let asset = AVURLAsset(url: chunks.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-            guard let track = try await asset.loadTracks(withMediaType: .audio).first else {
+            guard let track = try await chunks.asset.loadTrack(withTrackID: chunks.trackID) else {
                 throw PCMContainer.ReadError.noAudioTrack
             }
             
@@ -297,7 +321,7 @@ extension PCMContainer.Chunks {
                 AVLinearPCMIsBigEndianKey: false,
                 AVLinearPCMIsNonInterleaved: channelCount <= 2,
             ]
-            let reader = try AVAssetReader(asset: asset)
+            let reader = try AVAssetReader(asset: chunks.asset)
             let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
             output.alwaysCopiesSampleData = false
             guard reader.canAdd(output) else { throw PCMContainer.ReadError.assetReaderError }

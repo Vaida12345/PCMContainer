@@ -42,7 +42,7 @@ struct ChunksTests {
         defer { try? FileManager.default.removeItem(atPath: file.path) }
         try writeMultiChannelFixture(original, to: file)
         
-        let chunks = try PCMContainer.chunks(from: file, sampleRate: requestedSampleRate, maximumFrameCount: 4_096)
+        let chunks = try await PCMContainer.chunks(from: file, sampleRate: requestedSampleRate, maximumFrameCount: 4_096)
         #expect(chunks.channelCount == 6)
         let collected = try await collect(chunks)
         let whole = try await PCMContainer(from: file, sampleRate: requestedSampleRate)
@@ -75,7 +75,7 @@ struct ChunksTests {
         defer { try? FileManager.default.removeItem(atPath: file.path) }
         
         let maximumFrameCount = 4_000
-        let chunks = try PCMContainer.chunks(from: file, sampleRate: requestedSampleRate, maximumFrameCount: maximumFrameCount)
+        let chunks = try await PCMContainer.chunks(from: file, sampleRate: requestedSampleRate, maximumFrameCount: maximumFrameCount)
         let rate = requestedSampleRate ?? nativeSampleRate
         let expected = Int((Double(frameCount) * rate / nativeSampleRate).rounded())
         #expect(chunks.sampleRate == rate)
@@ -222,7 +222,7 @@ struct ChunksTests {
     @Test func cancellationEndsIteration() async throws {
         let file = try await writeFixture(makeFixture(sampleRate: 48_000, channelCount: 2, frameCount: 48_000))
         defer { try? FileManager.default.removeItem(atPath: file.path) }
-        let chunks = try PCMContainer.chunks(from: file, sampleRate: 44_100, maximumFrameCount: 1_000)
+        let chunks = try await PCMContainer.chunks(from: file, sampleRate: 44_100, maximumFrameCount: 1_000)
         
         let endedAfterThrowing = await Task {
             var iterator = chunks.makeAsyncIterator()
@@ -239,8 +239,112 @@ struct ChunksTests {
         #expect(endedAfterThrowing)
     }
     
+    // MARK: - Containers
+
+    /// The audio track of a movie is read, and decodes to what was written.
+    @Test func movieAudioTrackIsRead() async throws {
+        let original = makeFixture(sampleRate: 48_000, channelCount: 2, frameCount: 48_000)
+        let audio = try await writeFixture(original)
+        defer { try? FileManager.default.removeItem(atPath: audio.path) }
+        let movie = temporaryMovieFile()
+        defer { try? FileManager.default.removeItem(atPath: movie.path) }
+        try await writeMovie(to: movie, audio: audio)
+
+        let chunks = try await PCMContainer.chunks(from: movie, maximumFrameCount: 4_096)
+        #expect(chunks.channelCount == 2)
+        #expect(chunks.sampleRate == 48_000)
+        #expect(abs(chunks.estimatedFrameCount - 48_000) <= 1)
+
+        let decoded = try await collect(chunks)
+        #expect(decoded.content.shape == [2, 48_000])
+        #expect(differingValues(decoded.content, original.content) == 0)
+    }
+
+    /// A movie without an audio track throws `noAudioTrack` before decoding.
+    @Test func movieWithoutAudioThrows() async throws {
+        let movie = temporaryMovieFile()
+        defer { try? FileManager.default.removeItem(atPath: movie.path) }
+        try await writeMovie(to: movie, audio: nil)
+
+        await #expect(throws: PCMContainer.ReadError.noAudioTrack) {
+            _ = try await PCMContainer.chunks(from: movie)
+        }
+    }
+
     // MARK: - Helpers
-    
+
+    private func temporaryMovieFile() -> FinderItem {
+        FinderItem(at: NSTemporaryDirectory()) / "pcm_chunks_\(UUID().uuidString).mov"
+    }
+
+    /// Writes a QuickTime movie with one second of black 64×64 video and, if given, the samples of `audio`, passed through as linear PCM.
+    private func writeMovie(to file: FinderItem, audio: FinderItem?) async throws {
+        let writer = try AVAssetWriter(outputURL: file.url, fileType: .mov)
+
+        let video = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: 64,
+            AVVideoHeightKey: 64,
+        ])
+        video.expectsMediaDataInRealTime = false
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: video, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: 64,
+            kCVPixelBufferHeightKey as String: 64,
+        ])
+        writer.add(video)
+
+        // The audio is passed through, so the decoded samples can be compared exactly.
+        var reader: AVAssetReader?
+        var readerOutput: AVAssetReaderTrackOutput?
+        var audioInput: AVAssetWriterInput?
+        if let audio {
+            let asset = AVURLAsset(url: audio.url)
+            let track = try #require(try await asset.loadTracks(withMediaType: .audio).first)
+            let formatDescription = try await track.load(.formatDescriptions).first
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+            let assetReader = try AVAssetReader(asset: asset)
+            assetReader.add(output)
+            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: formatDescription)
+            input.expectsMediaDataInRealTime = false
+            writer.add(input)
+            reader = assetReader
+            readerOutput = output
+            audioInput = input
+        }
+
+        #expect(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        reader?.startReading()
+
+        for frame in 0..<10 {
+            while !video.isReadyForMoreMediaData {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            var pixelBuffer: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, try #require(adaptor.pixelBufferPool), &pixelBuffer)
+            let buffer = try #require(pixelBuffer)
+            CVPixelBufferLockBaseAddress(buffer, [])
+            memset(CVPixelBufferGetBaseAddress(buffer), 0, CVPixelBufferGetDataSize(buffer))
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 10))
+        }
+        video.markAsFinished()
+
+        if let readerOutput, let audioInput {
+            while let sampleBuffer = readerOutput.copyNextSampleBuffer() {
+                while !audioInput.isReadyForMoreMediaData {
+                    try await Task.sleep(for: .milliseconds(1))
+                }
+                audioInput.append(sampleBuffer)
+            }
+            audioInput.markAsFinished()
+        }
+
+        await writer.finishWriting()
+        if let error = writer.error { throw error }
+    }
+
     /// The whole signal through one `AVAudioConverter`, with the decoder's settings, trimmed or padded to the length the duration implies.
     private func oneShotResample(_ content: MultiArray<Float>, from rate: Double, to target: Double) throws -> MultiArray<Float> {
         let channelCount = content.shape[0]

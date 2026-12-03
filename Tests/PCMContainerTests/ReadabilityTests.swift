@@ -48,7 +48,7 @@ struct ReadabilityTests {
     @Test(arguments: files)
     func streamLoads(file: (name: String, extension: String)) async throws {
         let item = try Self.item(file.name, file.extension)
-        let chunks = try PCMContainer.chunks(from: item)
+        let chunks = try await PCMContainer.chunks(from: item)
         
         #expect(chunks.sampleRate > 0)
         #expect(chunks.channelCount > 0)

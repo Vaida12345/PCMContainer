@@ -12,7 +12,7 @@ import AVFoundation
 
 extension PCMContainer {
     
-    /// Error thrown by `init(from:)` and `write(to:as:)`.
+    /// Error thrown by `init(from:)`, `chunks(from:)`, and `write(to:as:)`.
     public enum ReadError: Error {
         case assetReaderError
         case conversionFailed
@@ -42,7 +42,7 @@ extension PCMContainer {
         from source: FinderItem,
         sampleRate: Double? = nil
     ) async throws {
-        let chunks = try Self.chunks(from: source, sampleRate: sampleRate)
+        let chunks = try await Self.chunks(from: source, sampleRate: sampleRate)
         var content = MultiArray<Float>.zeros(chunks.channelCount, max(0, chunks.estimatedFrameCount))
         var frameCount = 0
         for try await chunk in chunks {
