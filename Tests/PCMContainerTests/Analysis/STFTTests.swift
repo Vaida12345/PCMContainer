@@ -15,7 +15,7 @@ import MultiArray
 struct STFTTests {
     
     @Test func increment() async throws {
-        let source = FinderItem(at: "/Users/vaida/DataBase/Swift Package/Test Reference/PCMContainer/increment.m4a")
+        let source = try FinderItem.bundleItem(forResource: "increment", withExtension: "m4a", subdirectory: "Resources", in: .module)
         let stft = try await source.load(.pcm).mono().shortTimeFourierTransform()
         print(stft.spectrum.shape)
         Attachment.record(stft.rendered()!)

@@ -15,14 +15,14 @@ import MultiArray
 struct ChromaTests {
     
     @Test func increment() async throws {
-        let source = FinderItem(at: "/Users/vaida/DataBase/Swift Package/Test Reference/PCMContainer/increment.m4a")
+        let source = try FinderItem.bundleItem(forResource: "increment", withExtension: "m4a", subdirectory: "Resources", in: .module)
         let chroma = try await source.load(.pcm).mono().chroma()
         Attachment.record(chroma.values.rendered()!)
     }
     
     @Test func dynamicTimeWarping() async throws {
-        let lhs = FinderItem(at: "/Users/vaida/DataBase/Swift Package/Test Reference/PCMContainer/increment.m4a")
-        let rhs = FinderItem(at: "/Users/vaida/DataBase/Swift Package/Test Reference/PCMContainer/increment_slow.m4a")
+        let lhs = try FinderItem.bundleItem(forResource: "increment", withExtension: "m4a", subdirectory: "Resources", in: .module)
+        let rhs = try FinderItem.bundleItem(forResource: "increment_slow", withExtension: "m4a", subdirectory: "Resources", in: .module)
         let lChroma = try await lhs.load(.pcm).mono().chroma()
         let rChroma = try await rhs.load(.pcm).mono().chroma()
         let warping = lChroma.dynamicTimeWarping(to: rChroma)

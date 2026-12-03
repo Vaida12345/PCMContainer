@@ -17,7 +17,7 @@ import Foundation
 struct IOTests {
     /// Verifies that externally encoded audio can still be decoded and written back out.
     @Test func autoencode() async throws {
-        let source = FinderItem(at: "/Users/vaida/DataBase/Swift Package/Test Reference/PCMContainer/increment.m4a")
+        let source = try FinderItem.bundleItem(forResource: "increment", withExtension: "m4a", subdirectory: "Resources", in: .module)
         let pcm = try await source.load(.pcm)
         
         let temp = FinderItem(at: "/Users/vaida/DataBase/Swift Package/Test Reference/Temp/PCMContainer")/"\(UUID()).wav"
